@@ -36,5 +36,6 @@ tonic-prost-build = "0.14.5"
 http = "1.4.0"
 http-body = "1.0.1"
 ntest = "0.9.5"
+opentelemetry_sdk = { version = "0.31.0", features = ["testing"] }
 tokio = { version = "1.49.0", features = ["rt", "rt-multi-thread", "time", "test-util"] }
 tower = { version = "0.5.2", features = ["util"] }

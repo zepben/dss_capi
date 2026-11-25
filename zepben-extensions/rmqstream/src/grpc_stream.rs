@@ -2,7 +2,8 @@ use bytes::Bytes;
 use std::error::Error;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::mpsc::{self, error::TrySendError};
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tokio_stream::wrappers::ReceiverStream;
@@ -18,7 +19,7 @@ use crate::{
         proto::{StreamSummary, open_dss_results_stream_client::OpenDssResultsStreamClient},
     },
     retry::{BACKOFF_DELAY, with_retries_from},
-    stats::Stats,
+    stats::{Stats, StreamTimes},
 };
 
 pub mod codec;
@@ -50,6 +51,7 @@ pub struct GrpcResultsStream {
     /// The task running the `StreamResults` call. `None` once the call's result has been taken.
     call: Option<JoinHandle<CallResult>>,
     stats: Arc<Stats>,
+    times: StreamTimes,
 }
 
 impl GrpcResultsStream {
@@ -93,12 +95,18 @@ impl GrpcResultsStream {
 
         // inflight messages are not tracked for gRPC, as there are no per-message confirmations.
         let (inflight_tx, _) = watch::channel(0);
+        let stats = Arc::new(Stats::new(inflight_tx));
+
+        // registered after the stats are created, as that initialises the global meter provider.
+        let times = StreamTimes::start();
+        times.register_global();
 
         GrpcResultsStream {
             address: address.to_string(),
             sender: Some(sender),
             call: Some(call),
-            stats: Arc::new(Stats::new(inflight_tx)),
+            stats,
+            times,
         }
     }
 
@@ -117,7 +125,20 @@ impl GrpcResultsStream {
         };
 
         let start = Instant::now();
-        let result = sender.send(EncodedBatch(Bytes::copy_from_slice(msg))).await;
+        let batch = EncodedBatch(Bytes::copy_from_slice(msg));
+
+        // only the wait for space in the channel is recorded as blocked time, which is when the
+        // result processor is behind. try sending without waiting first, to tell when that is.
+        let result = match sender.try_send(batch) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(batch)) => {
+                self.times.start_blocked();
+                let result = sender.send(batch).await.map_err(|_| ());
+                self.times.end_blocked();
+                result
+            }
+            Err(TrySendError::Closed(_)) => Err(()),
+        };
         self.stats.add_busy(start.elapsed()).await;
 
         match result {
@@ -128,6 +149,7 @@ impl GrpcResultsStream {
             Err(_) => {
                 // the request stream has been dropped, so the call has ended. find out why.
                 let outcome = describe(&self.call_result().await);
+                self.times.finish();
 
                 // metrics are flushed by the panic hook.
                 self.stats.messages_failed.add(1);
@@ -151,7 +173,10 @@ impl GrpcResultsStream {
             return -1;
         }
 
-        match self.call_result().await {
+        let result = self.call_result().await;
+        self.times.finish();
+
+        match result {
             Ok(response) => {
                 let summary = response.into_inner();
                 info!(
@@ -201,6 +226,7 @@ impl GrpcResultsStream {
             }
         }
         self.sender = None;
+        self.times.finish();
 
         info!("disconnected from gRPC results stream to {}", self.address);
         self.stats.flush();

@@ -275,7 +275,18 @@ async fn messages_arrive_unchanged_and_finish_returns_succeeded() {
     assert_eq!(stream.stats.messages_sent, 3);
     assert_eq!(stream.stats.bytes_sent, 1004);
 
+    // the server kept up, so sending was never blocked.
+    assert_eq!(0.0, stream.times.blocked_seconds());
+
+    // the open time stops increasing once the stream is finished.
+    let open = stream.times.open_seconds();
+    assert!(open > 0.0);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(open, stream.times.open_seconds());
+
+    let times = stream.times.clone();
     stream.disconnect().await;
+    assert_eq!(open, times.open_seconds());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -365,6 +376,7 @@ async fn slow_server_blocks_sender() {
     let server = TestServer::start(results.clone(), TestHealth::serving());
 
     let mut stream = connect(&server).await;
+    let times = stream.times.clone();
     let sent = Arc::new(AtomicUsize::new(0));
     let sender = tokio::spawn({
         let sent = sent.clone();
@@ -388,10 +400,18 @@ async fn slow_server_blocks_sender() {
     );
     assert!(!sender.is_finished());
 
+    // the stall is counted as blocked time while it is happening.
+    let blocked = times.blocked_seconds();
+    assert!(blocked > 0.4, "blocked for {blocked}s");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(times.blocked_seconds() >= blocked + 0.1);
+    assert!(times.open_seconds() >= times.blocked_seconds());
+
     // once the server reads, everything is sent.
     gate.notify_one();
     let mut stream = sender.await.unwrap();
     assert_eq!(1, stream.finish().await);
+    assert!(times.blocked_seconds() >= blocked + 0.1);
 
     let received = results.received();
     assert_eq!(MESSAGES, received.len());
@@ -492,7 +512,13 @@ async fn disconnect_without_finish_cancels_the_stream() {
     let mut stream = connect(&server).await;
     send_received(&mut stream, &results).await;
 
+    let times = stream.times.clone();
     stream.disconnect().await;
+
+    // the open time stops increasing on disconnect, even without finishing.
+    let open = times.open_seconds();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(open, times.open_seconds());
 
     // the server must not see a half-close, which would mean the results are complete.
     while results.ended().is_none() {
