@@ -113,9 +113,9 @@ impl<T: StreamProducer + 'static> ResultsStream<T> {
             })
             .await;
 
+        // metrics are flushed by the panic hook.
         if let Err(e) = result {
             self.stats.increment_messages_failed();
-            self.stats.flush();
             panic!("failed to stream message: {e}")
         }
     }
@@ -205,9 +205,9 @@ fn record_confirmation(stats: Arc<Stats>, confirmation: ConfirmationResult) {
             stats.increment_messages_unconfirmed();
             warn!("failed to stream message: unconfirmed")
         }
+        // metrics are flushed by the panic hook.
         Err(e) => {
             stats.increment_messages_failed();
-            stats.flush();
             panic!("failed to stream message: {e}")
         }
     }

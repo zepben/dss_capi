@@ -4,7 +4,7 @@
 //! option, to avoid having to check all atomic uses for ordering constraints. It would be possible
 //! to use a more relaxed memory ordering.
 
-use crate::monitoring::initialise_metrics;
+use crate::monitoring::{flush_metrics, initialise_metrics};
 
 use opentelemetry::{global, metrics::Counter};
 use opentelemetry_sdk::metrics::SdkMeterProvider;
@@ -103,7 +103,7 @@ impl Stats {
     /// Flush the metrics tracking these statistics.
     pub fn flush(&self) {
         if let Some(ref metrics_provider) = self.metrics_provider {
-            let _ = metrics_provider.force_flush();
+            flush_metrics(metrics_provider);
         }
     }
 }

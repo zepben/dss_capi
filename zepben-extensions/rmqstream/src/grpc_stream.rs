@@ -129,8 +129,8 @@ impl GrpcResultsStream {
                 // the request stream has been dropped, so the call has ended. find out why.
                 let outcome = describe(&self.call_result().await);
 
+                // metrics are flushed by the panic hook.
                 self.stats.messages_failed.add(1);
-                self.stats.flush();
                 error!(
                     "failed to stream message to {} after sending {} messages ({} bytes): {outcome}",
                     self.address,
