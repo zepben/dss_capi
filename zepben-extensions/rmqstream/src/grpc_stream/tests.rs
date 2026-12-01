@@ -1,4 +1,5 @@
 use super::*;
+use crate::grpc_stream::metrics::{LATENCY_BUCKETS, SIZE_BUCKETS};
 use crate::grpc_stream::proto::{
     StreamStatus,
     open_dss_results_stream_server::{OpenDssResultsStream, OpenDssResultsStreamServer},
@@ -228,7 +229,7 @@ impl Drop for TestServer {
 }
 
 async fn connect(server: &TestServer) -> GrpcResultsStream {
-    GrpcResultsStream::connect(&server.address, RETRY_DELAY).await
+    GrpcResultsStream::connect(&server.address, RETRY_DELAY, None).await
 }
 
 /// Run `f` as a task, and return its panic message.
@@ -331,7 +332,7 @@ async fn connect_panics_if_never_serving() {
     let address = server.address.clone();
 
     let message = expect_panic(async move {
-        GrpcResultsStream::connect(&address, RETRY_DELAY).await;
+        GrpcResultsStream::connect(&address, RETRY_DELAY, None).await;
     })
     .await;
 
@@ -354,7 +355,7 @@ async fn connect_panics_if_nothing_is_listening() {
     let address = server.address.clone();
 
     let message = expect_panic(async move {
-        GrpcResultsStream::connect(&address, RETRY_DELAY).await;
+        GrpcResultsStream::connect(&address, RETRY_DELAY, None).await;
     })
     .await;
 
@@ -525,4 +526,425 @@ async fn disconnect_without_finish_cancels_the_stream() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert_eq!(Some(Err(Code::Cancelled)), results.ended());
+}
+
+/// A meter provider which exports to memory, for checking the gRPC client metrics.
+struct TestMeter {
+    provider: opentelemetry_sdk::metrics::SdkMeterProvider,
+    exporter: opentelemetry_sdk::metrics::InMemoryMetricExporter,
+}
+
+#[derive(Debug, PartialEq)]
+enum PointValue {
+    Count(u64),
+    Histogram {
+        count: u64,
+        sum: f64,
+        bounds: Vec<f64>,
+    },
+}
+
+#[derive(Debug)]
+struct Point {
+    name: String,
+    unit: String,
+    attributes: Vec<(String, String)>,
+    value: PointValue,
+}
+
+impl TestMeter {
+    fn new() -> Self {
+        let exporter = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
+        let provider = opentelemetry_sdk::metrics::SdkMeterProvider::builder()
+            .with_periodic_exporter(exporter.clone())
+            .build();
+        TestMeter { provider, exporter }
+    }
+
+    fn meter(&self) -> Meter {
+        use opentelemetry::metrics::MeterProvider;
+        self.provider.meter(METER_NAME)
+    }
+
+    /// Collect the `grpc.*` metrics.
+    fn collect(&self) -> Vec<Point> {
+        use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData};
+
+        self.exporter.reset();
+        self.provider.force_flush().unwrap();
+
+        let mut points = Vec::new();
+        for resource_metrics in self.exporter.get_finished_metrics().unwrap() {
+            for scope_metrics in resource_metrics.scope_metrics() {
+                for metric in scope_metrics.metrics() {
+                    if !metric.name().starts_with("grpc.") {
+                        continue;
+                    }
+                    let mut add = |attributes: Vec<(String, String)>, value| {
+                        points.push(Point {
+                            name: metric.name().to_string(),
+                            unit: metric.unit().to_string(),
+                            attributes,
+                            value,
+                        })
+                    };
+                    match metric.data() {
+                        AggregatedMetrics::U64(MetricData::Sum(sum)) => {
+                            for point in sum.data_points() {
+                                add(
+                                    attributes(point.attributes()),
+                                    PointValue::Count(point.value()),
+                                );
+                            }
+                        }
+                        AggregatedMetrics::F64(MetricData::Histogram(histogram)) => {
+                            for point in histogram.data_points() {
+                                add(
+                                    attributes(point.attributes()),
+                                    PointValue::Histogram {
+                                        count: point.count(),
+                                        sum: point.sum(),
+                                        bounds: point.bounds().collect(),
+                                    },
+                                );
+                            }
+                        }
+                        AggregatedMetrics::U64(MetricData::Histogram(histogram)) => {
+                            for point in histogram.data_points() {
+                                add(
+                                    attributes(point.attributes()),
+                                    PointValue::Histogram {
+                                        count: point.count(),
+                                        sum: point.sum() as f64,
+                                        bounds: point.bounds().collect(),
+                                    },
+                                );
+                            }
+                        }
+                        other => panic!("unexpected data for {}: {other:?}", metric.name()),
+                    }
+                }
+            }
+        }
+        points
+    }
+}
+
+fn attributes<'a>(
+    attributes: impl Iterator<Item = &'a opentelemetry::KeyValue>,
+) -> Vec<(String, String)> {
+    let mut attributes: Vec<_> = attributes
+        .map(|kv| (kv.key.to_string(), kv.value.to_string()))
+        .collect();
+    attributes.sort();
+    attributes
+}
+
+/// The expected attributes of a point.
+fn expected_attributes(
+    server: &TestServer,
+    method: &str,
+    status: Option<&str>,
+) -> Vec<(String, String)> {
+    let mut attributes = vec![
+        (String::from("grpc.method"), method.to_string()),
+        (
+            String::from("grpc.target"),
+            format!("dns:///{}", server.address),
+        ),
+    ];
+    if let Some(status) = status {
+        attributes.push((String::from("grpc.status"), status.to_string()));
+    }
+    attributes.sort();
+    attributes
+}
+
+/// Find the single point of `name` with the given attributes.
+fn point<'a>(points: &'a [Point], name: &str, attributes: &[(String, String)]) -> &'a PointValue {
+    let found: Vec<_> = points
+        .iter()
+        .filter(|point| point.name == name && point.attributes == attributes)
+        .collect();
+    assert_eq!(1, found.len(), "{name} {attributes:?} in {points:#?}");
+    &found[0].value
+}
+
+/// Check the A66 client metrics of `calls` calls to `method` ending with `status`, with the given
+/// total bytes sent and received, and return the total duration.
+fn check_calls(
+    points: &[Point],
+    server: &TestServer,
+    method: &str,
+    status: &str,
+    calls: u64,
+    sent: f64,
+    rcvd: f64,
+) -> f64 {
+    let ended = expected_attributes(server, method, Some(status));
+
+    let mut durations = Vec::new();
+    for (name, unit, bounds, sum) in [
+        (
+            "grpc.client.attempt.duration",
+            "s",
+            &LATENCY_BUCKETS[..],
+            None,
+        ),
+        ("grpc.client.call.duration", "s", &LATENCY_BUCKETS[..], None),
+        (
+            "grpc.client.attempt.sent_total_compressed_message_size",
+            "By",
+            &SIZE_BUCKETS[..],
+            Some(sent),
+        ),
+        (
+            "grpc.client.attempt.rcvd_total_compressed_message_size",
+            "By",
+            &SIZE_BUCKETS[..],
+            Some(rcvd),
+        ),
+    ] {
+        let PointValue::Histogram {
+            count,
+            sum: actual_sum,
+            bounds: actual_bounds,
+        } = point(points, name, &ended)
+        else {
+            panic!("{name} is not a histogram");
+        };
+        assert_eq!(calls, *count, "{name}");
+        assert_eq!(bounds, &actual_bounds[..], "{name}");
+        match sum {
+            Some(sum) => assert_eq!(sum, *actual_sum, "{name}"),
+            None => durations.push(*actual_sum),
+        }
+        let units: Vec<_> = points
+            .iter()
+            .filter(|point| point.name == name)
+            .map(|point| point.unit.as_str())
+            .collect();
+        assert!(units.iter().all(|u| *u == unit), "{name} units {units:?}");
+    }
+
+    assert!(
+        points
+            .iter()
+            .filter(|point| point.name == "grpc.client.attempt.started")
+            .all(|point| point.unit == "{attempt}")
+    );
+
+    // the attempt is the whole call, as tonic doesn't retry.
+    assert_eq!(durations[0], durations[1]);
+    durations[0]
+}
+
+fn attempts_started(points: &[Point], server: &TestServer, method: &str) -> u64 {
+    match point(
+        points,
+        "grpc.client.attempt.started",
+        &expected_attributes(server, method, None),
+    ) {
+        PointValue::Count(count) => *count,
+        other => panic!("attempts started is {other:?}"),
+    }
+}
+
+async fn connect_metered(server: &TestServer, meter: &TestMeter) -> GrpcResultsStream {
+    GrpcResultsStream::connect(&server.address, RETRY_DELAY, Some(meter.meter())).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[timeout(10000)]
+async fn successful_call_metrics() {
+    let meter = TestMeter::new();
+    let server = TestServer::start(
+        TestResults::new(StreamStatus::Succeeded),
+        TestHealth::serving(),
+    );
+
+    let mut stream = connect_metered(&server, &meter).await;
+    let messages: [&[u8]; 3] = [&[0xff, 0xfe, 0x00, 0x01], &[], &[0x0a; 1000]];
+    for msg in messages {
+        stream.send(msg).await;
+    }
+    assert_eq!(1, stream.finish().await);
+    stream.disconnect().await;
+
+    let points = meter.collect();
+    assert_eq!(1, attempts_started(&points, &server, STREAM_RESULTS_METHOD));
+    assert_eq!(1, attempts_started(&points, &server, HEALTH_CHECK_METHOD));
+
+    // a SUCCEEDED summary is 2 bytes, and so is a SERVING health check response. the health check
+    // request is empty.
+    let duration = check_calls(
+        &points,
+        &server,
+        STREAM_RESULTS_METHOD,
+        "OK",
+        1,
+        1004.0,
+        2.0,
+    );
+    assert!(duration > 0.0);
+    check_calls(&points, &server, HEALTH_CHECK_METHOD, "OK", 1, 0.0, 2.0);
+
+    // only these 5 metrics are recorded: 2 counter points and 2 per histogram.
+    assert_eq!(2 + 4 * 2, points.len(), "{points:#?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[timeout(10000)]
+async fn failed_summary_is_an_ok_call() {
+    let meter = TestMeter::new();
+    let server = TestServer::start(
+        TestResults::new(StreamStatus::Failed),
+        TestHealth::serving(),
+    );
+
+    let mut stream = connect_metered(&server, &meter).await;
+    stream.send(&[1, 2, 3]).await;
+    assert_eq!(2, stream.finish().await);
+
+    // the call succeeded at the gRPC level; the result processor reported the failure.
+    check_calls(
+        &meter.collect(),
+        &server,
+        STREAM_RESULTS_METHOD,
+        "OK",
+        1,
+        3.0,
+        2.0,
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[timeout(10000)]
+async fn server_failed_call_metrics() {
+    let meter = TestMeter::new();
+    let mut results = TestResults::new(StreamStatus::Succeeded);
+    results.fail_after = Some(1);
+    let server = TestServer::start(results, TestHealth::serving());
+
+    let mut stream = connect_metered(&server, &meter).await;
+    expect_panic(async move {
+        loop {
+            stream.send(&[1, 2, 3]).await;
+        }
+    })
+    .await;
+
+    let points = meter.collect();
+    assert_eq!(1, attempts_started(&points, &server, STREAM_RESULTS_METHOD));
+    let PointValue::Histogram { count, sum, .. } = point(
+        &points,
+        "grpc.client.attempt.sent_total_compressed_message_size",
+        &expected_attributes(&server, STREAM_RESULTS_METHOD, Some("UNAVAILABLE")),
+    ) else {
+        panic!("not a histogram");
+    };
+    assert_eq!(1, *count);
+    // at least the message the server received was sent.
+    assert!(*sum >= 3.0 && *sum % 3.0 == 0.0, "{sum}");
+    check_calls(
+        &points,
+        &server,
+        STREAM_RESULTS_METHOD,
+        "UNAVAILABLE",
+        1,
+        *sum,
+        0.0,
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[timeout(10000)]
+async fn cancelled_call_metrics() {
+    let meter = TestMeter::new();
+    let results = TestResults::new(StreamStatus::Succeeded);
+    let server = TestServer::start(results.clone(), TestHealth::serving());
+
+    let mut stream = connect_metered(&server, &meter).await;
+    send_received(&mut stream, &results).await;
+    stream.disconnect().await;
+
+    check_calls(
+        &meter.collect(),
+        &server,
+        STREAM_RESULTS_METHOD,
+        "CANCELLED",
+        1,
+        1.0,
+        0.0,
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[timeout(10000)]
+async fn health_check_metrics_record_every_attempt() {
+    let meter = TestMeter::new();
+    let health = TestHealth::new([
+        ServingStatus::NotServing,
+        ServingStatus::NotServing,
+        ServingStatus::Serving,
+    ]);
+    let server = TestServer::start(TestResults::new(StreamStatus::Succeeded), health);
+
+    let stream = connect_metered(&server, &meter).await;
+    stream.disconnect().await;
+
+    // NOT_SERVING is a successful call. each response is 2 bytes.
+    let points = meter.collect();
+    assert_eq!(3, attempts_started(&points, &server, HEALTH_CHECK_METHOD));
+    check_calls(&points, &server, HEALTH_CHECK_METHOD, "OK", 3, 0.0, 6.0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[timeout(10000)]
+async fn health_check_metrics_when_nothing_is_listening() {
+    let meter = TestMeter::new();
+    let mut server = TestServer::start(
+        TestResults::new(StreamStatus::Succeeded),
+        TestHealth::serving(),
+    );
+    server.kill();
+    let address = server.address.clone();
+    let test_meter = meter.meter();
+
+    expect_panic(async move {
+        GrpcResultsStream::connect(&address, RETRY_DELAY, Some(test_meter)).await;
+    })
+    .await;
+
+    let points = meter.collect();
+    let attempts = MAX_RETRIES as u64 + 1;
+    assert_eq!(
+        attempts,
+        attempts_started(&points, &server, HEALTH_CHECK_METHOD)
+    );
+    check_calls(
+        &points,
+        &server,
+        HEALTH_CHECK_METHOD,
+        "UNAVAILABLE",
+        attempts,
+        0.0,
+        0.0,
+    );
+}
+
+#[test]
+fn bucket_boundaries_match_grpc_java() {
+    // OpenTelemetryConstants.LATENCY_BUCKETS and SIZE_BUCKETS in grpc-java 1.71.0.
+    assert_eq!(41, LATENCY_BUCKETS.len());
+    assert_eq!(
+        [0.0, 0.00001, 0.00005, 0.0001, 0.0003],
+        LATENCY_BUCKETS[..5]
+    );
+    assert_eq!([10.0, 20.0, 50.0, 100.0], LATENCY_BUCKETS[37..]);
+    assert_eq!(14, SIZE_BUCKETS.len());
+    assert_eq!(4294967296.0, SIZE_BUCKETS[13]);
+    for buckets in [&LATENCY_BUCKETS[..], &SIZE_BUCKETS[..]] {
+        assert!(buckets.windows(2).all(|pair| pair[0] < pair[1]));
+    }
 }

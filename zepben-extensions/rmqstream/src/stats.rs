@@ -113,7 +113,7 @@ impl Stats {
 }
 
 /// The name of the meter for all results stream metrics.
-const METER_NAME: &str = "results_stream";
+pub const METER_NAME: &str = "results_stream";
 
 /// How long a gRPC results stream has been open, and how long sending has been blocked waiting for
 /// the result processor. These are exposed as observable counters, which are read from atomics and
@@ -182,11 +182,6 @@ impl StreamTimes {
             .with_description("Time the results stream has been open")
             .with_callback(move |observer| observer.observe(times.open_seconds(), &attributes))
             .build();
-    }
-
-    /// Register the observable counters with the `results_stream` meter of the global provider.
-    pub fn register_global(&self) {
-        self.register(&global::meter(METER_NAME));
     }
 
     /// Start waiting for space in the send channel. A wait in progress is included in the blocked

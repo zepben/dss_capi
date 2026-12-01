@@ -1,4 +1,6 @@
 use bytes::Bytes;
+use opentelemetry::{global, metrics::Meter};
+use prost::Message;
 use std::error::Error;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -6,7 +8,8 @@ use tokio::sync::mpsc::{self, error::TrySendError};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
-use tokio_stream::wrappers::ReceiverStream;
+use tokio_stream::{StreamExt, wrappers::ReceiverStream};
+use tonic::Code;
 use tonic::transport::{Channel, Endpoint};
 use tonic_health::pb::{
     HealthCheckRequest, health_check_response::ServingStatus, health_client::HealthClient,
@@ -16,13 +19,15 @@ use tracing::{debug, error, info, warn};
 use crate::{
     grpc_stream::{
         codec::EncodedBatch,
+        metrics::{GrpcClientMetrics, HEALTH_CHECK_METHOD, STREAM_RESULTS_METHOD},
         proto::{StreamSummary, open_dss_results_stream_client::OpenDssResultsStreamClient},
     },
     retry::{BACKOFF_DELAY, with_retries_from},
-    stats::{Stats, StreamTimes},
+    stats::{METER_NAME, Stats, StreamTimes},
 };
 
 pub mod codec;
+pub mod metrics;
 
 #[allow(dead_code, clippy::all)]
 pub mod proto {
@@ -61,12 +66,24 @@ impl GrpcResultsStream {
     ///
     /// This function panics if the result processor is not healthy after retries.
     pub async fn new(address: &str) -> GrpcResultsStream {
-        Self::connect(address, BACKOFF_DELAY).await
+        Self::connect(address, BACKOFF_DELAY, None).await
     }
 
-    /// As [GrpcResultsStream::new], with the given initial delay between connection attempts.
-    pub(crate) async fn connect(address: &str, initial_retry_delay: Duration) -> GrpcResultsStream {
+    /// As [GrpcResultsStream::new], with the given initial delay between connection attempts, and
+    /// the meter to record metrics with (the global `results_stream` meter if `None`).
+    pub(crate) async fn connect(
+        address: &str,
+        initial_retry_delay: Duration,
+        meter: Option<Meter>,
+    ) -> GrpcResultsStream {
         debug!("connecting to gRPC results stream at {address}");
+
+        // inflight messages are not tracked for gRPC, as there are no per-message confirmations.
+        // the stats are created first, as that initialises the global meter provider.
+        let (inflight_tx, _) = watch::channel(0);
+        let stats = Arc::new(Stats::new(inflight_tx));
+        let meter = meter.unwrap_or_else(|| global::meter(METER_NAME));
+        let metrics = GrpcClientMetrics::new(&meter, address);
 
         let endpoint = match Endpoint::from_shared(format!("http://{address}")) {
             Ok(endpoint) => endpoint.connect_timeout(CONNECT_TIMEOUT),
@@ -78,7 +95,7 @@ impl GrpcResultsStream {
             "connecting to the result processor",
             |_: &String| true,
             || {},
-            || connect_healthy(&endpoint),
+            || connect_healthy(&endpoint, &metrics),
         )
         .await
         {
@@ -88,18 +105,31 @@ impl GrpcResultsStream {
 
         let (sender, receiver) = mpsc::channel(CHANNEL_CAPACITY);
         let mut client = OpenDssResultsStreamClient::new(channel);
-        let call =
-            tokio::spawn(async move { client.stream_results(ReceiverStream::new(receiver)).await });
+
+        // bytes are counted as messages are taken from the request stream to be sent. the call is
+        // recorded when it ends, or as cancelled if the task is aborted.
+        let mut call_metrics = metrics.start_call(STREAM_RESULTS_METHOD);
+        let sent = call_metrics.sent();
+        let requests = ReceiverStream::new(receiver).map(move |batch: EncodedBatch| {
+            sent.fetch_add(batch.0.len() as u64, std::sync::atomic::Ordering::SeqCst);
+            batch
+        });
+        let call = tokio::spawn(async move {
+            let result = client.stream_results(requests).await;
+            match &result {
+                Ok(response) => {
+                    call_metrics.add_rcvd(response.get_ref().encoded_len());
+                    call_metrics.end(Code::Ok);
+                }
+                Err(status) => call_metrics.end(status.code()),
+            }
+            result
+        });
 
         info!("connected to gRPC results stream at {address}");
 
-        // inflight messages are not tracked for gRPC, as there are no per-message confirmations.
-        let (inflight_tx, _) = watch::channel(0);
-        let stats = Arc::new(Stats::new(inflight_tx));
-
-        // registered after the stats are created, as that initialises the global meter provider.
         let times = StreamTimes::start();
-        times.register_global();
+        times.register(&meter);
 
         GrpcResultsStream {
             address: address.to_string(),
@@ -248,20 +278,40 @@ impl GrpcResultsStream {
     }
 }
 
-/// Connect to the result processor, and check that it is serving.
-async fn connect_healthy(endpoint: &Endpoint) -> Result<Channel, String> {
-    let channel = endpoint.connect().await.map_err(|e| error_chain(&e))?;
+/// Connect to the result processor, and check that it is serving. Each attempt is recorded as a
+/// health check call, including connecting, as a grpc-java call includes picking a subchannel.
+async fn connect_healthy(
+    endpoint: &Endpoint,
+    metrics: &GrpcClientMetrics,
+) -> Result<Channel, String> {
+    let mut call = metrics.start_call(HEALTH_CHECK_METHOD);
+
+    let channel = match endpoint.connect().await {
+        Ok(channel) => channel,
+        Err(e) => {
+            call.end(Code::Unavailable);
+            return Err(error_chain(&e));
+        }
+    };
 
     let request = HealthCheckRequest {
         service: String::new(),
     };
-    let response = timeout(
-        CONNECT_TIMEOUT,
-        HealthClient::new(channel.clone()).check(request),
-    )
-    .await
-    .map_err(|_| String::from("timed out waiting for health check"))?
-    .map_err(|status| format!("health check failed: {status}"))?;
+    call.add_sent(request.encoded_len());
+    let mut client = HealthClient::new(channel.clone());
+    let response = match timeout(CONNECT_TIMEOUT, client.check(request)).await {
+        Ok(Ok(response)) => response,
+        Ok(Err(status)) => {
+            call.end(status.code());
+            return Err(format!("health check failed: {status}"));
+        }
+        Err(_) => {
+            call.end(Code::DeadlineExceeded);
+            return Err(String::from("timed out waiting for health check"));
+        }
+    };
+    call.add_rcvd(response.get_ref().encoded_len());
+    call.end(Code::Ok);
 
     match response.into_inner().status() {
         ServingStatus::Serving => Ok(channel),
